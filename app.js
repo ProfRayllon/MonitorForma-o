@@ -4400,6 +4400,16 @@ function getTeacherRosterIndex() {
   return state._teacherRosterIndex;
 }
 
+// Fração do professor em cada status. Com vários cursos filtrados vem de statusShares
+// (ex.: concluiu 2 de 3 = 0,67 concluído); senão o status único vale 1.
+function teacherStatusShares(row = {}) {
+  return row.statusShares || { [teacherDisplayStatus(row.resultado)]: 1 };
+}
+
+function teacherDoneShare(row = {}) {
+  return teacherStatusShares(row)[TEACHER_STATUS_DONE] || 0;
+}
+
 function teacherIdentityKey(row = {}) {
   return `${String(row.inep || "").trim()}|${normalize(row.nome)}`;
 }
@@ -4793,24 +4803,31 @@ function getTeacherSchoolRows() {
     }
     const entry = byInep.get(r.inep);
     entry.total++;
-    if (isTeacherDoneStatus(r.resultado)) entry.concluidos++;
-    else entry.naoIniciados++;
-    entry.statusCounts[teacherDisplayStatus(r.resultado)]++;
+    entry.concluidos += teacherDoneShare(r);
+    Object.entries(teacherStatusShares(r)).forEach(([status, share]) => {
+      entry.statusCounts[status] = (entry.statusCounts[status] || 0) + share;
+    });
     entry.somaMedia += r.media || 0;
   });
 
-  return Array.from(byInep.values()).map((e) => ({
-    gre: e.gre,
-    inep: e.inep,
-    escola: e.escola,
-    esperado: e.esperado,
-    total: e.total,
-    concluidos: e.concluidos,
-    naoIniciados: e.naoIniciados,
-    statusCounts: e.statusCounts,
-    mediaEscola: e.total > 0 ? Math.round((e.somaMedia / e.total) * 10) / 10 : 0,
-    pct: e.total > 0 ? Math.round((e.concluidos / e.total) * 100) : 0,
-  }));
+  return Array.from(byInep.values()).map((e) => {
+    const concluidos = Math.round(e.concluidos);
+    return {
+      gre: e.gre,
+      inep: e.inep,
+      escola: e.escola,
+      esperado: e.esperado,
+      total: e.total,
+      concluidos,
+      concluidosExato: e.concluidos,
+      naoIniciados: Math.max(0, e.total - concluidos),
+      // true só quando todos concluíram todos os cursos considerados (evita arredondamento).
+      todosConcluidos: e.total > 0 && e.concluidos >= e.total - 1e-9,
+      statusCounts: e.statusCounts,
+      mediaEscola: e.total > 0 ? Math.round((e.somaMedia / e.total) * 10) / 10 : 0,
+      pct: e.total > 0 ? Math.round((e.concluidos / e.total) * 100) : 0,
+    };
+  });
 }
 
 function filteredTeacherPersonRows() {
@@ -4876,20 +4893,68 @@ function getFilteredTeacherRowsByReportFilters() {
     return true;
   });
 
-  const importedByTeacher = new Map();
+  // Com cursos escolhidos no filtro, cada professor recebe statusShares: a fração dos cursos
+  // selecionados em cada status (curso sem linha conta como "Sem matrícula"). Somando as frações,
+  // a taxa da escola/GRE vira a média das taxas de cada curso, como no BI.
+  // O "resultado" exibido por professor é o menor status entre os cursos (concluiu todos).
+  // Sem filtro de curso ("Todos"), mantém o melhor status entre os cursos que o professor tem.
+  const scopeCourseIds = courseIds.size ? [...courseIds] : null;
+
+  const rowsByTeacher = new Map();
   importedRows.forEach((row) => {
     const key = teacherIdentityKey(row);
     if (!key || key === "|") return;
-    const current = importedByTeacher.get(key);
+    if (!rowsByTeacher.has(key)) rowsByTeacher.set(key, new Map());
+    const byCourse = rowsByTeacher.get(key);
+    const courseKey = row.cursoId || "";
+    const current = byCourse.get(courseKey);
     if (!current) {
-      importedByTeacher.set(key, row);
+      byCourse.set(courseKey, { ...row, resultado: teacherDisplayStatus(row.resultado) });
       return;
     }
+    // Linhas duplicadas do mesmo curso: mantém o melhor resultado daquele curso.
     if ((row.conclusao || 0) > (current.conclusao || 0)) current.conclusao = row.conclusao || 0;
     if ((row.media || 0) > (current.media || 0)) current.media = row.media || 0;
-    current.resultado = higherTeacherStatus(teacherDisplayStatus(current.resultado), teacherDisplayStatus(row.resultado));
+    current.resultado = higherTeacherStatus(current.resultado, teacherDisplayStatus(row.resultado));
     if (!current.email && row.email) current.email = row.email;
-    if (!current.importedAt && row.importedAt) current.importedAt = row.importedAt;
+  });
+
+  const importedByTeacher = new Map();
+  rowsByTeacher.forEach((byCourse, key) => {
+    const present = [...byCourse.values()];
+    const first = present[0];
+    if (!scopeCourseIds) {
+      importedByTeacher.set(key, {
+        ...first,
+        resultado: present.reduce((best, r) => higherTeacherStatus(best, r.resultado), first.resultado),
+        conclusao: Math.max(...present.map((r) => Number(r.conclusao || 0))),
+        media: Math.max(...present.map((r) => Number(r.media || 0))),
+        email: present.find((r) => r.email)?.email || "",
+        importedAt: present.find((r) => r.importedAt)?.importedAt || "",
+      });
+      return;
+    }
+    let resultado = null;
+    let conclusao = Infinity;
+    const statusShares = {};
+    scopeCourseIds.forEach((courseId) => {
+      const courseRow = byCourse.get(courseId);
+      const status = courseRow ? courseRow.resultado : TEACHER_STATUS_NO_ENROLLMENT;
+      statusShares[status] = (statusShares[status] || 0) + 1 / scopeCourseIds.length;
+      resultado = resultado === null || (TEACHER_STATUS_RANK[status] ?? -1) < (TEACHER_STATUS_RANK[resultado] ?? -1)
+        ? status
+        : resultado;
+      conclusao = Math.min(conclusao, courseRow ? Number(courseRow.conclusao || 0) : 0);
+    });
+    importedByTeacher.set(key, {
+      ...first,
+      resultado: resultado ?? first.resultado,
+      statusShares,
+      conclusao: Number.isFinite(conclusao) ? conclusao : Number(first.conclusao || 0),
+      media: present.reduce((sum, r) => sum + Number(r.media || 0), 0) / present.length,
+      email: present.find((r) => r.email)?.email || "",
+      importedAt: present.find((r) => r.importedAt)?.importedAt || "",
+    });
   });
 
   const usedKeys = new Set();
@@ -4904,6 +4969,7 @@ function getFilteredTeacherRowsByReportFilters() {
       conclusao: Number(imported.conclusao || 0),
       media: Number(imported.media || 0),
       resultado: teacherDisplayStatus(imported.resultado),
+      statusShares: imported.statusShares,
       cursoId: imported.cursoId || baseRow.cursoId,
       formacaoId: imported.formacaoId || baseRow.formacaoId,
       importedAt: imported.importedAt || "",
@@ -5562,10 +5628,12 @@ function renderTeachersArea() {
       .reduce((s, sc) => s + getTeacherExpectedByInep(sc.inep, sc), 0)
     : schools.filter((sc) => sc.gre === state.user?.gre).reduce((s, sc) => s + getTeacherExpectedByInep(sc.inep, sc), 0);
   const totalInscritos = allPersonRows.length;
-  const totalConcluidos = allPersonRows.filter((r) => isTeacherDoneStatus(r.resultado)).length;
+  // Com vários cursos, soma frações: concluídos = média de concluintes por curso.
+  const somaConcluidos = allPersonRows.reduce((sum, r) => sum + teacherDoneShare(r), 0);
+  const totalConcluidos = Math.round(somaConcluidos);
   const totalNaoIniciados = Math.max(0, totalInscritos - totalConcluidos);
-  const pctNaoIniciados = totalInscritos > 0 ? Math.round((totalNaoIniciados / totalInscritos) * 100) : 0;
-  const pctGeral = totalInscritos > 0 ? Math.round((totalConcluidos / totalInscritos) * 100) : 0;
+  const pctGeral = totalInscritos > 0 ? Math.round((somaConcluidos / totalInscritos) * 100) : 0;
+  const pctNaoIniciados = totalInscritos > 0 ? 100 - pctGeral : 0;
   const totalEscolas = schoolRows.length;
   const escolasConcluidas = schoolRows.filter((s) => s.pct >= 75).length;
 
@@ -5601,7 +5669,12 @@ function renderTeachersArea() {
       renderTeacherRegionalGauge(schoolRows);
 
       const byStatus = Object.fromEntries(TEACHER_STATUSES.map((s) => [s, 0]));
-      allPersonRows.forEach((r) => { byStatus[teacherDisplayStatus(r.resultado)]++; });
+      allPersonRows.forEach((r) => {
+        Object.entries(teacherStatusShares(r)).forEach(([status, share]) => {
+          byStatus[status] = (byStatus[status] || 0) + share;
+        });
+      });
+      Object.keys(byStatus).forEach((status) => { byStatus[status] = Math.round(byStatus[status]); });
       state._teacherPersonStatusCounts = { concluidos: totalConcluidos, naoIniciados: totalNaoIniciados, byStatus };
       renderTeacherStatusChart(state._teacherPersonStatusCounts);
     }
@@ -5652,7 +5725,7 @@ function renderTeacherRegionalGauge(schoolRows) {
   let pct, summaryText, hintText, doneLabel, pendingLabel;
   if (state.teacherRegionalGaugeView === "escola") {
     const schoolsWithData = schoolRows.filter((s) => s.total > 0);
-    const schoolsDone = schoolsWithData.filter((s) => s.concluidos === s.total).length;
+    const schoolsDone = schoolsWithData.filter((s) => s.todosConcluidos).length;
     const totalSchools = schoolsWithData.length;
     const pendingSchools = totalSchools - schoolsDone;
     pct = totalSchools > 0 ? Math.round((schoolsDone / totalSchools) * 100) : 0;
@@ -5922,7 +5995,7 @@ function renderTeacherGreBars(schoolRows, strictAdmin = true) {
     if (!byGre.has(s.gre)) byGre.set(s.gre, { base: 0, concluidos: 0 });
     const e = byGre.get(s.gre);
     e.base += s.total;
-    e.concluidos += s.concluidos;
+    e.concluidos += s.concluidosExato ?? s.concluidos;
   });
 
   const entries = [...byGre.entries()]
@@ -5930,7 +6003,7 @@ function renderTeacherGreBars(schoolRows, strictAdmin = true) {
     .map(([gre, item]) => ({
       gre,
       base: item.base,
-      concluidos: item.concluidos,
+      concluidos: Math.round(item.concluidos),
       percent: item.base > 0 ? Math.round((item.concluidos / item.base) * 100) : 0,
     }))
     .sort((a, b) => getGreNumber(a.gre) - getGreNumber(b.gre));
