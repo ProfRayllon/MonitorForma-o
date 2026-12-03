@@ -75,6 +75,16 @@ const state = {
 const SUPABASE_URL = "https://intswvnfmizbttlrqhdt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_XwPyaNxJ1BFTplBsTRmOLQ_wBOp1OUm";
 const db = window.supabase?.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) || null;
+// Escolas retiradas do monitoramento (alinhado com a base do IEG/BI em 03/12/2026).
+// Ficam fora dos painéis de diretores e professores sem apagar dados: a base SIAGE
+// é sincronizada toda semana e traria as escolas de volta. Para reincluir, tire o INEP daqui.
+const EXCLUDED_SCHOOL_INEPS = new Set([
+  "25093959", "25104330", "25106830", "25129309", "25136127", "25094670", "25095013", "25092898",
+  "25104071", "25068083", "25136160", "25136143", "25129317", "25001868", "25001876", "25001914",
+  "25000373", "25001825", "25129325", "25136119", "25136151", "25016083", "25126350",
+]);
+const isExcludedSchool = (inep) => EXCLUDED_SCHOOL_INEPS.has(String(inep || "").trim());
+
 const SESSION_KEY = "monitor-current-user";
 const SIDEBAR_COLLAPSED_KEY = "monitor-sidebar-collapsed";
 const DB_PAGE_SIZE = 1000;
@@ -295,7 +305,7 @@ async function loadLatestSiageOfficialBase() {
 
   state.base = {
     ...state.base,
-    schools: escolas.map((row) => ({
+    schools: escolas.filter((row) => !isExcludedSchool(row.inep)).map((row) => ({
       gre: row.gre || "",
       inep: row.inep || "",
       escola: row.escola || "",
@@ -2032,7 +2042,7 @@ function getFormationRows(formation = getFormation()) {
 
   // Usa os dados importados como fonte primaria, sem limitar por lista estatica.
   // Isso garante que todos os INEPs da planilha aparecem.
-  let rows = (formation.rows || []).map((row) => {
+  let rows = (formation.rows || []).filter((row) => !isExcludedSchool(row.inep)).map((row) => {
     const rec = recursoMap.get(String(row.inep)) || {};
     const recurso_inscricao = rec.recurso_inscricao || "";
     const recurso_credenciamento = rec.recurso_credenciamento || "";
@@ -4123,7 +4133,7 @@ async function saveSiageImport() {
       if (updateError) throw updateError;
       try { await cleanupOldSiageLots(2); } catch { /* limpeza não bloqueia o salvamento */ }
 
-      state.base.schools = draft.escolas.map((row) => ({
+      state.base.schools = draft.escolas.filter((row) => !isExcludedSchool(row.inep)).map((row) => ({
         gre: row.gre,
         inep: row.inep,
         escola: row.escola,
@@ -4390,7 +4400,7 @@ function getTeacherRosterIndex() {
       escola: item.escola || "",
       nome: item.nome || "",
     };
-    if (!inep) return;
+    if (!inep || isExcludedSchool(inep)) return;
     rows.push(normalized);
     countByInep.set(inep, (countByInep.get(inep) || 0) + 1);
     if (nomeKey) byNameInep.set(`${nomeKey}|${inep}`, normalized);
@@ -4885,6 +4895,7 @@ function getFilteredTeacherRowsByReportFilters() {
   const coursesById = new Map(state.courses.map((c) => [c.id, c]));
 
   const importedRows = state.teacherRows.filter((row) => {
+    if (isExcludedSchool(row.inep)) return false;
     const rowFormationId = row.formacaoId || state.teacherFormationId;
     if (formationIds.size && !formationIds.has(rowFormationId)) return false;
     const course = coursesById.get(row.cursoId);
@@ -5005,7 +5016,7 @@ function getDashboardRows() {
     ? allFormationCourses.filter((c) => c.id === state.dashboardCourseFilter)
     : allFormationCourses;
   const courseIdSet = new Set(filteredCourses.map((c) => c.id));
-  let rows = state.teacherRows.filter((r) => courseIdSet.has(r.cursoId));
+  let rows = state.teacherRows.filter((r) => courseIdSet.has(r.cursoId) && !isExcludedSchool(r.inep));
   if (!isAdmin) rows = rows.filter((r) => r.gre === userGre);
   else if (state.dashboardGreFilter !== "todos") rows = rows.filter((r) => r.gre === state.dashboardGreFilter);
   return { rows, allFormationCourses, filteredCourses };
